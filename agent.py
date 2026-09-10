@@ -677,7 +677,7 @@ class CustomAIAgent(conversation.ConversationEntity):
             is_voice_request: bool = True,
             user_query: str = ""
     ):
-        """Unified execution loop supporting both streaming and static responses with shared lanes and cache guards."""
+        """Execution loop supporting both streaming and static responses with shared lanes and cache guards."""
         max_iterations = self.max_iterations
         ollama_client = await self._get_ollama_client()
         
