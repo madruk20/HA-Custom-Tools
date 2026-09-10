@@ -33,6 +33,12 @@ async def async_execute_media_action(
     
     def clean_name(name):
         return re.sub(r'[^a-z0-9]', '', str(name).lower())
+
+    def normalize_media_name(name):
+        """Strip generic media player noise words for cleaner matching."""
+        s = str(name).lower()
+        s = re.sub(r'\b(media_player|media player|player|speaker|switch|device)\b', '', s)
+        return re.sub(r'[^a-z0-9]', '', s)
         
     target_area_id = None
     
@@ -46,6 +52,21 @@ async def async_execute_media_action(
         source_device = dev_reg.async_get(device_id)
         if source_device and source_device.area_id:
             target_area_id = source_device.area_id
+
+    # Fallback: Infer area from device_name if device is in Home Assistant registry
+    if not target_area_id and device_name:
+        clean_dev = clean_name(device_name)
+        for ent in ent_reg.entities.values():
+            ent_strings = clean_name(ent.name or "") + clean_name(ent.original_name or "") + clean_name(ent.entity_id)
+            if clean_dev and (clean_dev in ent_strings or ent_strings in clean_dev):
+                if ent.area_id:
+                    target_area_id = ent.area_id
+                    break
+                elif ent.device_id:
+                    dev = dev_reg.async_get(ent.device_id)
+                    if dev and dev.area_id:
+                        target_area_id = dev.area_id
+                        break
             
     possible_players = []
     
@@ -53,7 +74,13 @@ async def async_execute_media_action(
     for entity in ent_reg.entities.values():
         if entity.domain == "media_player":
             state_obj = hass.states.get(entity.entity_id)
-            if getattr(entity, "platform", None) != "music_assistant":
+            
+            # Support both native 'mass' and custom 'music_assistant' platforms
+            is_mass = (
+                getattr(entity, "platform", None) in ["music_assistant", "mass"]
+                or (state_obj and "mass_player_id" in state_obj.attributes)
+            )
+            if not is_mass:
                 continue
                 
             if state_obj and state_obj.state not in ["unavailable", "unknown"]:
@@ -70,12 +97,35 @@ async def async_execute_media_action(
     target_media_player = None
     if device_name:
         clean_target = clean_name(device_name)
+        norm_target = normalize_media_name(device_name)
+
+        # 1. Normalized exact match (e.g. "bedroomtv" == "bedroomtv")
         for player in possible_players:
-            player_strings = clean_name(player.name or "") + clean_name(player.original_name or "") + clean_name(player.entity_id)
-            if clean_target in player_strings:
+            p_name = clean_name(player.name or player.original_name or "")
+            p_norm = normalize_media_name(player.name or player.original_name or "")
+            if (norm_target and norm_target == p_norm) or clean_target == p_name:
                 target_media_player = player.entity_id
                 break
-    else:
+
+        # 2. Bidirectional substring match
+        if not target_media_player:
+            for player in possible_players:
+                p_name = clean_name(player.name or player.original_name or "")
+                player_strings = p_name + clean_name(player.entity_id)
+                if (clean_target in player_strings) or (p_name and p_name in clean_target):
+                    target_media_player = player.entity_id
+                    break
+
+        # 3. Normalized substring match (ignoring noise words)
+        if not target_media_player and norm_target:
+            for player in possible_players:
+                p_norm = normalize_media_name(player.name or player.original_name or "")
+                if p_norm and (norm_target in p_norm or p_norm in norm_target):
+                    target_media_player = player.entity_id
+                    break
+
+    # If direct matching fails or wasn't provided, fall back to area defaults
+    if not target_media_player:
         if device_id:
             source_device = dev_reg.async_get(device_id)
             if source_device:
@@ -184,29 +234,58 @@ class MusicPlayerTool(llm.Tool):
     name = "music_player"
     description = "Control music playback via Music Assistant. Can target specific rooms or devices."
     
-    parameters = vol.Schema({
-        vol.Required(
-            "action", 
-            description="The media control action to perform. Choose from: 'play', 'pause', 'next', or 'previous'."
-        ): vol.In(["play", "pause", "next", "previous"]),
-        vol.Required(
-            "query",
-            description=(
-                "If the user mentions an artist, format strictly as 'Artist - Track' or 'Artist - Album'. "
-                "If the user ONLY states a song or album title, pass JUST that title text. "
-                "CRITICAL: Never guess, invent, or assume an artist name if the user did not explicitly say it. "
-                "Leave empty if action is 'pause', 'next', or 'previous'."
-            )
-        ): str,
-        vol.Optional(
-            "room",
-            description="Target room name ONLY if explicitly named by the user (e.g., 'playroom'). Otherwise, leave blank."
-        ): str,
-        vol.Optional(
-            "device_name",
-            description="Target device name ONLY if explicitly named by the user (e.g., 'Bedroom TV'). Otherwise, leave blank."
-        ): str
-    })
+    @property
+    def parameters(self) -> vol.Schema:
+        """Dynamically generate the schema with available Music Assistant players."""
+        device_list = []
+        
+        # Safely fetch active players using the Entity Registry
+        if hasattr(self, "hass") and self.hass:
+            ent_reg = er.async_get(self.hass)
+            
+            for entity in ent_reg.entities.values():
+                if entity.domain == "media_player":
+                    state_obj = self.hass.states.get(entity.entity_id)
+                    
+                    # Use the exact same validation logic from your execution core
+                    is_mass = (
+                        getattr(entity, "platform", None) in ["music_assistant", "mass"]
+                        or (state_obj and "mass_player_id" in state_obj.attributes)
+                    )
+                    
+                    if is_mass:
+                        # Prefer friendly name, fallback to original name or ID
+                        name = entity.name or entity.original_name or entity.entity_id
+                        if name and name not in device_list:
+                            device_list.append(name)
+
+        # Fallback to prevent schema validation crashes if no players are found
+        if not device_list:
+            device_list = ["none_found"]
+
+        return vol.Schema({
+            vol.Required(
+                "action", 
+                description="The media control action to perform. Choose from: 'play', 'pause', 'next', or 'previous'."
+            ): vol.In(["play", "pause", "next", "previous"]),
+            vol.Required(
+                "query",
+                description=(
+                    "If the user mentions an artist, format strictly as 'Artist - Track' or 'Artist - Album'. "
+                    "If the user ONLY states a song or album title, pass JUST that title text. "
+                    "CRITICAL: Never guess, invent, or assume an artist name if the user did not explicitly say it. "
+                    "Leave empty if action is 'pause', 'next', or 'previous'."
+                )
+            ): str,
+            vol.Optional(
+                "room",
+                description="Target room name ONLY if explicitly named by the user (e.g., 'playroom'). Otherwise, leave blank."
+            ): str,
+            vol.Optional(
+                "device_name",
+                description="Target device name. You MUST pick exactly one of the available choices based on the user's request. Leave blank if no device was specified."
+            ): vol.In(device_list)
+        })
 
     async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict:
         return await async_execute_media_action(
