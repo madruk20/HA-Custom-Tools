@@ -187,6 +187,30 @@ async def async_execute_media_action(
 
     elif action == "pause":
         try:
+            # If no specific device or room was targeted, pause ALL active players globally
+            if not target_room and not device_name:
+                playing_players = []
+                for entity in ent_reg.entities.values():
+                    if entity.domain == "media_player":
+                        state_obj = hass.states.get(entity.entity_id)
+                        if state_obj and state_obj.state in ["playing", "buffering"]:
+                            name = entity.name or entity.original_name or entity.entity_id
+                            playing_players.append((entity.entity_id, name))
+                
+                if not playing_players:
+                    return {"result": "No media players are currently playing music."}
+                
+                paused_names = []
+                for ent_id, name in playing_players:
+                    await hass.services.async_call(
+                        "media_player", "media_pause", {"entity_id": ent_id},
+                        blocking=True, context=context
+                    )
+                    paused_names.append(name)
+                
+                return {"result": f"Successfully paused playback on: {', '.join(paused_names)}."}
+
+            # Otherwise, use the specific resolved target player if a room/device was requested
             await hass.services.async_call(
                 "media_player", "media_pause", {"entity_id": target_media_player},
                 blocking=True, context=context
@@ -194,7 +218,7 @@ async def async_execute_media_action(
             return {"result": f"Successfully paused playback stream on {resolved_name}."}
         except Exception as e:
             return {"error": f"Failed to execute pause transport: {str(e)}"}
-
+        
     elif action == "next":
         try:
             await hass.services.async_call(
