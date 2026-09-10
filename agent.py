@@ -15,7 +15,10 @@ import re
 import aiohttp
 import ollama
 from qdrant_client import models
-from voluptuous_openapi import convert
+try:
+    from probatio import to_openapi as convert
+except ImportError:
+    from voluptuous_openapi import convert
 
 # Home Assistant Imports
 from homeassistant.components import conversation
@@ -125,6 +128,17 @@ class CustomAIAgent(conversation.ConversationEntity):
             except Exception as e:
                 _LOGGER.warning(f"⚠️ Failed to load semantic cache: {e}")
 
+    def _is_cacheable_query(self, query: str) -> bool:
+        """Prevent caching context-dependent shorthand or deictic phrases."""
+        clean = query.lower()
+        # Words that require previous context to make sense
+        volatile_keywords = ["reverse", "that", "it", "again", "same", "undo", "redo", "also", "too"]
+        if any(word in clean.split() for word in volatile_keywords):
+            return False
+        # Prevent caching ultra-short conversational filler phrases
+        if len(clean.split()) <= 2:
+            return False
+        return True
 
     def _save_cache(self):
         """Saves the RAM cache to disk so it survives reboots."""
@@ -151,7 +165,11 @@ class CustomAIAgent(conversation.ConversationEntity):
                 for name, obj in inspect.getmembers(module, inspect.isclass):
                     if issubclass(obj, llm.Tool) and obj is not llm.Tool:
                         tool_instance = obj()
+
+                        tool_instance.hass = self.hass
+
                         self.custom_tools[tool_instance.name] = tool_instance
+
                         _LOGGER.debug(f"✅ Dynamically loaded custom tool: {tool_instance.name}")
                         
             except Exception as e:
@@ -223,7 +241,7 @@ class CustomAIAgent(conversation.ConversationEntity):
     def _assemble_and_filter_tools(self, ha_api_instance, unlocked_tool_names):
         master_dict = {}
         for ha_tool in ha_api_instance.tools:
-            clean_name = ha_tool.name.replace("assist__", "")
+            clean_name = ha_tool.name.split("__")[-1]
             # Check against the dynamic blacklist
             if clean_name not in self.blacklisted_tools:
                 master_dict[ha_tool.name] = ha_tool
@@ -248,7 +266,7 @@ class CustomAIAgent(conversation.ConversationEntity):
         active_tools = {}
         tool_schemas = []
         for t_name, t_obj in master_dict.items():
-            clean_name = t_name.replace("assist__", "")
+            clean_name = t_name.split("__")[-1]
             
             # If unlocked_tool_names is None (bypassed), or the tool is in the list, include it
             if unlocked_tool_names is None or clean_name in unlocked_tool_names:
@@ -628,38 +646,26 @@ class CustomAIAgent(conversation.ConversationEntity):
 
         messages = [{"role": "system", "content": system_prompt}] + self.history[session_id]
 
-        # Check UI settings for streaming preference
-        enable_streaming = self.entry.options.get("enable_streaming", True)
+        # Check if this is a voice or console request for text filtering
+        is_voice_request = bool(user_input.device_id)
 
-        if enable_streaming:
-            _LOGGER.info("🌊 Using Streaming Tool Loop")
-            await self._execute_tool_loop_streaming(
-                messages=messages,
-                tool_schemas=active_tool_schemas,
-                ha_api_instance=ha_api_instance,
-                chat_log=chat_log,
-                session_id=session_id,
-                query_hash=query_hash,
-                memories=memories
-            )
-        # Don't stream the response back
-        else:
-            _LOGGER.info("🧱 Using Static Tool Loop (Streaming Disabled)")
-            await self._execute_tool_loop(
-                messages=messages,
-                tool_schemas=active_tool_schemas,
-                ha_api_instance=ha_api_instance,
-                chat_log=chat_log,
-                session_id=session_id,
-                query_hash=query_hash,
-                memories=memories
-            )
-
+        # Send response
+        _LOGGER.info("🚀 Executing Unified Tool Loop")
+        await self._execute_tool_loop(
+            messages=messages,
+            tool_schemas=active_tool_schemas,
+            ha_api_instance=ha_api_instance,
+            chat_log=chat_log,
+            session_id=session_id,
+            query_hash=query_hash,
+            memories=memories,
+            is_voice_request=is_voice_request,
+            user_query=user_query
+        )
 
         return conversation.async_get_result_from_chat_log(user_input, chat_log)
 
-
-    async def _execute_tool_loop_streaming(
+    async def _execute_tool_loop(
             self, 
             messages, 
             tool_schemas, 
@@ -667,17 +673,17 @@ class CustomAIAgent(conversation.ConversationEntity):
             chat_log: conversation.ChatLog, 
             session_id: str, 
             query_hash: str, 
-            memories: str
+            memories: str,
+            is_voice_request: bool = True,
+            user_query: str = ""
     ):
+        """Unified execution loop supporting both streaming and static responses with shared lanes and cache guards."""
         max_iterations = self.max_iterations
         ollama_client = await self._get_ollama_client()
         
-        # Track ONLY tools that execute successfully during this turn for caching
         successful_tools = []
-        # Track failed tool calls to prevent cache corruption
         failed_tools = []
         
-        # Set Ollama options
         ollama_options = {
             "num_ctx": self.entry.options.get("num_ctx", 32768), 
             "temperature": self.entry.options.get("temperature", 0.5),
@@ -685,20 +691,20 @@ class CustomAIAgent(conversation.ConversationEntity):
             "top_p": self.entry.options.get("top_p", 0.9),
             "repeat_penalty": self.entry.options.get("repeat_penalty", 1.1),
             "num_predict": self.entry.options.get("num_predict", 512),
-            "draft_num_predict": int(self.entry.options.get("draft_num_predict", 2))
+            "draft_num_predict": int(self.entry.options.get("draft_num_predict", 2)),
+            "mirostat": int(self.entry.options.get("mirostat", 0))
         }   
 
         selected_model = self.llm_model
         use_thinking = self.entry.options.get("thinking", False)    
         raw_keep_alive = self.entry.options.get("keep_alive", -1)
         keep_alive_val = -1 if raw_keep_alive == -1 else f"{raw_keep_alive}m"
-
-        _LOGGER.info(f"🚀 Attempting Ollama Chat with model: {selected_model}")
+        enable_streaming = self.entry.options.get("enable_streaming", True)
 
         for iteration in range(max_iterations):
             _LOGGER.info(
                 f"\n{'='*50}\n"
-                f"📤 LLM INFERENCE PAYLOAD DUMP (Iteration {iteration + 1} | Backend: {self.llm_backend_type})\n"
+                f"📤 LLM PAYLOAD DUMP (Iteration {iteration + 1} | Streaming: {enable_streaming})\n"
                 f"{'='*50}\n"
                 f"TOOLS PROVIDED:\n{json.dumps(tool_schemas, indent=2)}\n\n"
                 f"MESSAGES PAYLOAD:\n{json.dumps(messages, indent=2)}\n"
@@ -710,212 +716,158 @@ class CustomAIAgent(conversation.ConversationEntity):
             tool_calls_buffer = []
             final_metadata = {}
 
-            # =================================================================
-            # BRANCH A: Cloud Providers & OpenAI Compatible Frameworks
-            # =================================================================
-            if self.llm_backend_type in ["openai_official", "openai_compatible"]:
-                # Translate parameters to standard OpenAI endpoint formatting keys
-                cloud_payload = {
-                    "model": selected_model,
-                    "messages": messages,
-                    "stream": True,
-                    "temperature": self.entry.options.get("temperature", 0.5),
-                    "top_p": self.entry.options.get("top_p", 0.9),
-                    "max_tokens": self.entry.options.get("num_predict", 512)
-                }
-                if tool_schemas:
-                    cloud_payload["tools"] = tool_schemas
+            if enable_streaming:
+                if self.llm_backend_type in ["openai_official", "openai_compatible"]:
+                    cloud_payload = {
+                        "model": selected_model,
+                        "messages": messages,
+                        "stream": True,
+                        "temperature": self.entry.options.get("temperature", 0.5),
+                        "top_p": self.entry.options.get("top_p", 0.9),
+                        "max_tokens": self.entry.options.get("num_predict", 512)
+                    }
+                    if tool_schemas:
+                        cloud_payload["tools"] = tool_schemas
 
-                headers = {"Content-Type": "application/json"}
-                if self.llm_api_key:
-                    headers["Authorization"] = f"Bearer {self.llm_api_key}"
+                    headers = {"Content-Type": "application/json"}
+                    if self.llm_api_key:
+                        headers["Authorization"] = f"Bearer {self.llm_api_key}"
 
-                ssl_context = get_default_context() if self.chat_url.startswith("https") else False
+                    ssl_context = get_default_context() if self.base_api_url.startswith("https") else False
+                    chat_url = f"{self.base_api_url}/chat/completions"
 
-                async def _transform_cloud_stream():
-                    timeout = aiohttp.ClientTimeout(total=60.0)
-                    async with aiohttp.ClientSession(timeout=timeout) as session:
-                        async with session.post(self.chat_url, json=cloud_payload, headers=headers, ssl=ssl_context) as resp:
-                            if resp.status != 200:
-                                err_text = await resp.text()
-                                _LOGGER.error(f"❌ Cloud Backend Error Response ({resp.status}): {err_text}")
-                                yield {"content": f"Connection error to backend provider: Status {resp.status}"}
-                                return
-
-                            # Process Server-Sent Events (SSE) data stream chunks
-                            async for line in resp.content:
-                                line = line.decode("utf-8").strip()
-                                if not line or not line.startswith("data: "):
-                                    continue
-                                
-                                data_str = line.removeprefix("data: ").strip()
-                                if data_str == "[DONE]":
-                                    break
-
-                                try:
-                                    chunk_json = json.loads(data_str)
-                                    choices = chunk_json.get("choices", [])
-                                    if not choices:
+                    async def _transform_cloud_stream():
+                        timeout = aiohttp.ClientTimeout(total=60.0)
+                        async with aiohttp.ClientSession(timeout=timeout) as session:
+                            async with session.post(chat_url, json=cloud_payload, headers=headers, ssl=ssl_context) as resp:
+                                if resp.status != 200:
+                                    yield {"content": f"Connection error: Status {resp.status}"}
+                                    return
+                                async for line in resp.content:
+                                    line = line.decode("utf-8").strip()
+                                    if not line or not line.startswith("data: "):
                                         continue
-                                        
-                                    delta = choices[0].get("delta", {})
-                                    out_delta = {}
+                                    data_str = line.removeprefix("data: ").strip()
+                                    if data_str == "[DONE]":
+                                        break
+                                    try:
+                                        chunk_json = json.loads(data_str)
+                                        choices = chunk_json.get("choices", [])
+                                        if not choices:
+                                            continue
+                                        delta = choices[0].get("delta", {})
+                                        out_delta = {}
+                                        if raw_reasoning := delta.get("reasoning_content"):
+                                            out_delta["thinking_content"] = raw_reasoning
+                                            full_thinking_out.append(raw_reasoning)
+                                        if raw_content := delta.get("content"):
+                                            out_delta["content"] = self._clean_chunk(raw_content) if is_voice_request else raw_content
+                                            full_content_out.append(raw_content)
+                                        if cloud_tools := delta.get("tool_calls"):
+                                            for ct in cloud_tools:
+                                                idx = ct.get("index", 0)
+                                                while len(tool_calls_buffer) <= idx:
+                                                    tool_calls_buffer.append({"function": {"name": "", "arguments": ""}})
+                                                func_delta = ct.get("function", {})
+                                                if name_chunk := func_delta.get("name"):
+                                                    tool_calls_buffer[idx]["function"]["name"] += name_chunk
+                                                if args_chunk := func_delta.get("arguments"):
+                                                    tool_calls_buffer[idx]["function"]["arguments"] += args_chunk
+                                        if out_delta:
+                                            yield out_delta
+                                    except Exception:
+                                        pass
 
-                                    if raw_reasoning := delta.get("reasoning_content"):
-                                        out_delta["thinking_content"] = raw_reasoning
-                                        full_thinking_out.append(raw_reasoning)
+                    async for _ in chat_log.async_add_delta_content_stream(self.entity_id, _transform_cloud_stream()):
+                        pass
+                else:
+                    try:
+                        response_generator = await ollama_client.chat(
+                            model=selected_model, 
+                            messages=messages, 
+                            tools=tool_schemas if tool_schemas else None, 
+                            stream=True,
+                            think=use_thinking,
+                            options=ollama_options,
+                            keep_alive=keep_alive_val          
+                        )
+                    except Exception as e:
+                        await chat_log.async_add_delta_content(
+                            self.entity_id, {"role": "assistant", "content": "Connection error with AI engine."}
+                        )
+                        return
 
-                                    if raw_content := delta.get("content"):
-                                        # Scrub the chunk before yielding it to Home Assistant
-                                        cleaned_chunk = self._clean_chunk(raw_content)
-                                        if cleaned_chunk:
-                                            out_delta["content"] = cleaned_chunk                             
-                                        # Keep the raw content for the final polished string later
-                                        full_content_out.append(raw_content)
+                    async def _transform_ollama_stream():
+                        new_msg = True
+                        async for chunk in response_generator:
+                            if "eval_count" in chunk or "prompt_eval_count" in chunk:
+                                final_metadata.update(chunk)
+                            msg = chunk.get("message", {})
+                            delta = {}
+                            if new_msg:
+                                delta["role"] = "assistant"
+                                new_msg = False
+                            if thinking_trace := msg.get("thinking"):
+                                delta["thinking_content"] = thinking_trace
+                                full_thinking_out.append(thinking_trace)
+                            if content := msg.get("content"):
+                                delta["content"] = self._clean_chunk(content) if is_voice_request else content
+                                full_content_out.append(content)
+                            if raw_tool_calls := msg.get("tool_calls"):
+                                for tc in raw_tool_calls:
+                                    tool_calls_buffer.append(tc)
+                            if delta and ("content" in delta or "thinking_content" in delta):
+                                yield delta
 
-                                    if cloud_tools := delta.get("tool_calls"):
-                                        for ct in cloud_tools:
-                                            idx = ct.get("index", 0)
-                                            while len(tool_calls_buffer) <= idx:
-                                                tool_calls_buffer.append({"function": {"name": "", "arguments": ""}})
-                                            
-                                            func_delta = ct.get("function", {})
-                                            if name_chunk := func_delta.get("name"):
-                                                tool_calls_buffer[idx]["function"]["name"] += name_chunk
-                                            if args_chunk := func_delta.get("arguments"):
-                                                tool_calls_buffer[idx]["function"]["arguments"] += args_chunk
+                    async for _ in chat_log.async_add_delta_content_stream(self.entity_id, _transform_ollama_stream()):
+                        pass
 
-                                    if out_delta:
-                                        yield out_delta
-
-                                except Exception as parse_err:
-                                    _LOGGER.debug(f"Skipping unparseable cloud chunk line: {parse_err}")
-                                    yield {"content": "I am sorry, but I encountered a connection error with my cloud AI provider."}
-
-                async for _ in chat_log.async_add_delta_content_stream(self.entity_id, _transform_cloud_stream()):
-                    pass
-
-            # =================================================================
-            # BRANCH B: Native Local Ollama Client Module Routine
-            # =================================================================
+                full_content = "".join(full_content_out)
+                if is_voice_request:
+                    full_content = self._clean_tts_response(full_content)
             else:
                 try:
-                    response_generator = await ollama_client.chat(
+                    response = await ollama_client.chat(
                         model=selected_model, 
                         messages=messages, 
                         tools=tool_schemas if tool_schemas else None, 
-                        stream=True,
+                        stream=False,
                         think=use_thinking,
                         options=ollama_options,
                         keep_alive=keep_alive_val          
                     )
                 except Exception as e:
-                    await chat_log.async_add_delta_content(
-                        self.entity_id, 
-                        {"role": "assistant", "content": "I am sorry, but I encountered a connection error with my AI engine."}
-                    )
-                    _LOGGER.error(f"❌ Ollama connection error: {e}")
-                    return
+                    return "Connection error with AI engine."
 
-                async def _transform_ollama_stream():
-                    new_msg = True
-                    async for chunk in response_generator:
-                        if "eval_count" in chunk or "prompt_eval_count" in chunk:
-                            final_metadata.update(chunk)
-
-                        msg = chunk.get("message", {})
-                        delta = {}
-                        
-                        if new_msg:
-                            delta["role"] = "assistant"
-                            new_msg = False
-                        
-                        if thinking_trace := msg.get("thinking"):
-                            delta["thinking_content"] = thinking_trace
-                            full_thinking_out.append(thinking_trace)
-                        
-                        if content := msg.get("content"):
-                            # Scrub the chunk before yielding it to Home Assistant
-                            cleaned_chunk = self._clean_chunk(content)
-                            if cleaned_chunk:
-                                delta["content"] = cleaned_chunk
-                            
-                            # Keep the raw content for the final polished string later
-                            full_content_out.append(content)
-                            
-                        if raw_tool_calls := msg.get("tool_calls"):
-                            for tc in raw_tool_calls:
-                                tool_calls_buffer.append(tc)
-
-                        if delta and ("content" in delta or "thinking_content" in delta):
-                            yield delta
-
-                async for _ in chat_log.async_add_delta_content_stream(self.entity_id, _transform_ollama_stream()):
-                    pass
-
-                p_tokens = final_metadata.get("prompt_eval_count", 0)
-                p_time = final_metadata.get("prompt_eval_duration", 0) / 1e9
-                gen_tokens = final_metadata.get("eval_count", 0)
-                total_time = final_metadata.get("total_duration", 0) / 1e9
-                speed = f"{(gen_tokens / (total_time - p_time)):.2f} t/s" if (total_time - p_time) > 0 else "N/A"
-                _LOGGER.info(f"🤖 OLLAMA METRICS: Prompt: {p_tokens}t | Generated: {gen_tokens}t | Speed: {speed} | Total: {total_time:.2f}s")
-
-            # =================================================================
-            # POST-STREAM SYNCHRONIZATION
-            # =================================================================
-            if full_thinking_out:
-                _LOGGER.info(f"🧠 AI THINKING TRACE:\n{''.join(full_thinking_out)}")
-
-            full_content = "".join(full_content_out)
-
-            # Scrub final AI response of any unwanted text characters.
-            full_content = self._clean_tts_response(full_content)
+                raw_message = response.get("message", {}) if isinstance(response, dict) else getattr(response, "message", {})
+                raw_text = raw_message.get("content", "") if isinstance(raw_message, dict) else getattr(raw_message, "content", "")
+                tool_calls_buffer = raw_message.get("tool_calls", []) if isinstance(raw_message, dict) else getattr(raw_message, "tool_calls", [])
+                
+                final_text = re.sub(r'<think>.*?</think>', '', raw_text, flags=re.DOTALL).strip() if raw_text else ""
+                full_content = self._clean_tts_response(final_text) if is_voice_request else final_text
 
             safe_message = {"role": "assistant", "content": full_content}
-            
             if full_thinking_out:
                 safe_message["thinking"] = "".join(full_thinking_out)
 
+            ha_tool_calls = []
             if tool_calls_buffer:
                 safe_message["tool_calls"] = []
-                ha_tool_calls = [] # ✨ TRACE PART 1: The Input
-                
                 for idx, tc in enumerate(tool_calls_buffer):
                     func = tc.get("function", {}) if isinstance(tc, dict) else getattr(tc, "function", {})
                     name = func.get("name", "") if isinstance(func, dict) else getattr(func, "name", "")
                     args = func.get("arguments", {}) if isinstance(func, dict) else getattr(func, "arguments", {})
-                    
                     parsed_args = json.loads(args) if isinstance(args, str) and args.strip() else args
-                    
-                    # Generate a unique ID (Required by HA Trace)
                     tc_id = tc.get("id", f"call_{iteration}_{idx}") if isinstance(tc, dict) else getattr(tc, "id", f"call_{iteration}_{idx}")
                     
-                    safe_message["tool_calls"].append({
-                        "id": tc_id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": parsed_args
-                        }
-                    })
+                    safe_message["tool_calls"].append({"id": tc_id, "type": "function", "function": {"name": name, "arguments": parsed_args}})
+                    ha_tool_calls.append(llm.ToolInput(tool_name=name, tool_args=parsed_args, id=tc_id))
 
-                    # Build the Home Assistant native tool call object
-                    ha_tool_calls.append(
-                        llm.ToolInput(
-                            tool_name=name,
-                            tool_args=parsed_args,
-                            id=tc_id
-                        )
-                    )
-
-            # Attach tool calls and scrub text
-            if chat_log.content and isinstance(chat_log.content[-1], conversation.AssistantContent):
+            if not enable_streaming:
+                chat_log.content.append(conversation.AssistantContent(agent_id=self.entity_id, content=full_content or None, tool_calls=ha_tool_calls or None))
+            elif chat_log.content and isinstance(chat_log.content[-1], conversation.AssistantContent):
                 old_msg = chat_log.content[-1]
-                chat_log.content[-1] = conversation.AssistantContent(
-                    agent_id=old_msg.agent_id,
-                    content=full_content if full_content else None, # Replaces stream fragments with polished text
-                    tool_calls=ha_tool_calls if tool_calls_buffer else old_msg.tool_calls
-                )
+                chat_log.content[-1] = conversation.AssistantContent(agent_id=old_msg.agent_id, content=full_content or None, tool_calls=ha_tool_calls or old_msg.tool_calls)
 
             messages.append(safe_message)
             self.history[session_id].append(safe_message)
@@ -923,36 +875,22 @@ class CustomAIAgent(conversation.ConversationEntity):
             if not tool_calls_buffer:
                 break
                         
-            # =================================================================
-            # HYBRID EXECUTION ENGINE (Smart Grouping)
-            # =================================================================
+            # Shared Execution Lanes
             execution_lanes = {}
             unbound_counter = 0
-            
-            # 1. Inspect and Group Tools into Lanes
             for tool_call in safe_message["tool_calls"]:
-                raw_args_payload = tool_call["function"]["arguments"]
-                repaired_args, argument_warning = self._fix_invalid_arguments(raw_args_payload)
+                repaired_args, argument_warning = self._fix_invalid_arguments(tool_call["function"]["arguments"])
                 args = {k: v for k, v in repaired_args.items() if v is not None and v != ""}
-                
-                # Identify the target entity/area to prevent race conditions
                 target = args.get("name") or args.get("area") or args.get("room")
-                
-                if target:
-                    lane_key = f"target_{str(target).lower().strip()}"
-                else:
-                    lane_key = f"unbound_{unbound_counter}"
+                lane_key = f"target_{str(target).lower().strip()}" if target else f"unbound_{unbound_counter}"
+                if not target:
                     unbound_counter += 1
-                    
                 if lane_key not in execution_lanes:
                     execution_lanes[lane_key] = []
-                    
-                # Cache the cleaned args
                 tool_call["_clean_args"] = args
                 tool_call["_arg_warning"] = argument_warning
                 execution_lanes[lane_key].append(tool_call)
 
-            # 2. Define the isolated worker that processes a single lane sequentially
             async def _async_process_lane(lane_calls):
                 lane_results = []
                 for tc in lane_calls:
@@ -960,349 +898,54 @@ class CustomAIAgent(conversation.ConversationEntity):
                     args = tc["_clean_args"]
                     argument_warning = tc["_arg_warning"]
                     tc_id = tc.get("id")
-                    
-                    clean_cache_name = tool_name.replace("assist__", "")
+                    clean_cache_name = tool_name.split("__")[-1]
                     self.session_tool_cache[session_id].add(clean_cache_name)
-                    
-                    _LOGGER.info(f"⚙️ [LANE WORKER] Executing: {tool_name} with args {args}")
                     
                     try:
                         ha_tool_input = llm.ToolInput(tool_name=tool_name, tool_args=args, id=tc_id)
-                        
                         if tool_name in self.custom_tools:
                             result = await self.custom_tools[tool_name].async_call(self.hass, ha_tool_input, ha_api_instance.llm_context)
                         else:
                             result = await ha_api_instance.async_call_tool(ha_tool_input)
                         
                         successful_tools.append(clean_cache_name)
-                        
                         compressed_content = self._compress_tool_response(result, tool_name)
                         if argument_warning:
                             compressed_content += argument_warning
 
-                        # ✨ TRACE PART 2: The Result (Success)
                         lane_results.append({
                             "llm_msg": {"role": "tool", "content": compressed_content, "name": tool_name, "tool_call_id": tc_id},
                             "ha_trace": conversation.ToolResultContent(agent_id=self.entity_id, tool_name=tool_name, tool_result=compressed_content, tool_call_id=tc_id)
                         })
-                        
                     except Exception as e:
-                        _LOGGER.error(f"❌ [LANE WORKER] Tool exception {tool_name}: {e}")
-                        
-                        # Register the failure to abort the cache later
                         failed_tools.append(clean_cache_name)
-                        
-                        # Tell the AI exactly how to behave after a failure
-                        error_msg_str = json.dumps({
-                            "error": str(e),
-                            "system_directive": "This device failed to respond. Do not attempt to use alternative tools to achieve this goal. Stop and inform the user of the failure."
-                        })
-                        
-                        # TRACE PART 2: The Result (Error)
+                        error_msg_str = json.dumps({"error": str(e), "system_directive": "Device failed. Stop execution."})
                         lane_results.append({
                             "llm_msg": {"role": "tool", "content": error_msg_str, "name": tool_name, "tool_call_id": tc_id},
                             "ha_trace": conversation.ToolResultContent(agent_id=self.entity_id, tool_name=tool_name, tool_result=error_msg_str, tool_call_id=tc_id)
                         })
-                        
-                        # Stop executing subsequent tools in this lane
                         break
                 return lane_results
 
-            # 3. Fire lanes (Concurrently or Sequentially based on UI toggle)
             enable_parallel = self.entry.options.get("enable_parallel_tools", True)
             lane_tasks = [_async_process_lane(lane) for lane in execution_lanes.values()]
+            finished_lanes = await asyncio.gather(*lane_tasks) if enable_parallel else [await task for task in lane_tasks]
             
-            finished_lanes = []
-            if enable_parallel:
-                _LOGGER.debug("⚡ Firing execution lanes in PARALLEL")
-                finished_lanes = await asyncio.gather(*lane_tasks)
-            else:
-                _LOGGER.debug("🐢 Firing execution lanes SEQUENTIALLY")
-                # Await each lane task one by one, halting until the previous finishes
-                for task in lane_tasks:
-                    result = await task
-                    finished_lanes.append(result)
-            
-            # 4. Unpack the results safely and append them to history and the HA chat log
             for lane_results in finished_lanes:
                 for res in lane_results:
                     messages.append(res["llm_msg"])
                     self.history[session_id].append(res["llm_msg"])
                     chat_log.content.append(res["ha_trace"])
 
-        # --- COMMIT TO CACHE ON SUCCESS ---
         if failed_tools:
-            _LOGGER.warning(f"⚠️ [CACHE ABORTED] Routine '{query_hash}' contained failed tools: {list(set(failed_tools))}. Skipping cache save to prevent corrupt memory.")
-        elif successful_tools:
-            # We use a set to ensure unique tools are saved for this routine
+            _LOGGER.warning(f"⚠️ [CACHE ABORTED] Routine contained failed tools.")
+        elif successful_tools and self._is_cacheable_query(user_query):
             unique_tools = list(set(successful_tools))
-            _LOGGER.info(f"💾 [CACHE SUCCESS] Verified routine '{query_hash}'. Saving tools: {unique_tools}")
-            
-            self.semantic_cache[query_hash] = {
-                "tools": unique_tools,
-                "memories": memories
-            }
-            # Schedule the save to disk safely
+            _LOGGER.info(f"💾 [CACHE SUCCESS] Saving tools: {unique_tools}")
+            self.semantic_cache[query_hash] = {"tools": unique_tools, "memories": memories}
             self.hass.async_add_executor_job(self._save_cache)
-            
-        return "I had to stop thinking because I used too many tools."
-
-
-    async def _execute_tool_loop(
-            self, 
-            messages, 
-            tool_schemas, 
-            ha_api_instance, 
-            chat_log: conversation.ChatLog,
-            session_id: str, 
-            query_hash: str, 
-            memories: str):
-
-        max_iterations = self.max_iterations
-        # Track ONLY tools that execute successfully during this turn for caching
-        successful_tools = []
-        # Track failed tools to prevent cache corruption
-        failed_tools = []
-        
-        for iteration in range(max_iterations):
-            _LOGGER.info(
-                f"\n{'='*50}\n"
-                f"📤 OLLAMA PAYLOAD DUMP (Iteration {iteration + 1})\n"
-                f"{'='*50}\n"
-                f"TOOLS PROVIDED:\n{json.dumps(tool_schemas, indent=2)}\n\n"
-                f"MESSAGES PAYLOAD:\n{json.dumps(messages, indent=2)}\n"
-                f"{'='*50}\n"
-            )
-
-            # Pull settings directly from the UI widget configuration
-            ollama_options = {
-                "num_ctx": self.entry.options.get("num_ctx", 32768), 
-                "temperature": self.entry.options.get("temperature", 0.5),
-                "top_k": self.entry.options.get("top_k", 40),
-                "top_p": self.entry.options.get("top_p", 0.9),
-                "repeat_penalty": self.entry.options.get("repeat_penalty", 1.1),
-                "num_predict": self.entry.options.get("num_predict", 512),
-                "mirostat": int(self.entry.options.get("mirostat", 0))
-            }
-            selected_model = self.llm_model
-            use_thinking = self.entry.options.get("thinking", False)
-            
-            raw_keep_alive = self.entry.options.get("keep_alive", -1)
-            keep_alive_val = -1 if raw_keep_alive == -1 else f"{raw_keep_alive}m"
-
-            ollama_client = await self._get_ollama_client()
-
-            # 5. Execute
-            response = await ollama_client.chat(
-                model=selected_model, 
-                messages=messages, 
-                tools=tool_schemas, 
-                stream=False,
-                think=use_thinking,
-                options=ollama_options,
-                keep_alive=keep_alive_val          
-            )
-
-            p_tokens = response.get("prompt_eval_count", 0)
-            p_time = response.get("prompt_eval_duration", 0) / 1e9
-            gen_tokens = response.get("eval_count", 0)
-            total_time = response.get("total_duration", 0) / 1e9
-            speed = f"{(gen_tokens / (total_time - p_time)):.2f} t/s" if (total_time - p_time) > 0 else "N/A"
-            _LOGGER.info(f"🤖 OLLAMA VERBOSE: Prompt: {p_tokens}t | Generated: {gen_tokens}t | Speed: {speed} | Total: {total_time:.2f}s")
-            
-            raw_message = response.get("message", {}) if isinstance(response, dict) else getattr(response, "message", {})
-            raw_text = raw_message.get("content", "") if isinstance(raw_message, dict) else getattr(raw_message, "content", "")
-            raw_tool_calls = raw_message.get("tool_calls", []) if isinstance(raw_message, dict) else getattr(raw_message, "tool_calls", [])
-            
-            _LOGGER.info(f"📥 [RAW UNFILTERED OLLAMA RESPONSE]:\n{raw_text}")
-            final_text = re.sub(r'<think>.*?</think>', '', raw_text, flags=re.DOTALL).strip() if raw_text else ""
-
-            # Strip out any unwanted characters to final respsonse
-            final_text = self._clean_tts_response(final_text)
-            
-            safe_message = {"role": "assistant", "content": final_text}
-            ha_tool_calls = None
-
-            # =================================================================
-            # TRACE UI: Attach requested tools to the chat log
-            # =================================================================
-            ha_tool_calls = None
-            
-            if raw_tool_calls:
-                safe_message["tool_calls"] = []
-                ha_tool_calls = [] # Array for Home Assistant trace objects
-                
-                for idx, tc in enumerate(raw_tool_calls):
-                    func = tc.get("function", {}) if isinstance(tc, dict) else getattr(tc, "function", {})
-                    name = func.get("name", "") if isinstance(func, dict) else getattr(func, "name", "")
-                    args = func.get("arguments", {}) if isinstance(func, dict) else getattr(func, "arguments", {})
-                    
-                    # Ensure an ID exists for the UI trace
-                    tc_id = tc.get("id", f"call_{iteration}_{idx}") if isinstance(tc, dict) else getattr(tc, "id", f"call_{iteration}_{idx}")
-                    
-                    safe_message["tool_calls"].append({
-                        "id": tc_id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": args
-                        }
-                    })
-                    
-                    # Build native trace object
-                    ha_tool_calls.append(
-                        llm.ToolInput(
-                            tool_name=name,
-                            tool_args=args,
-                            id=tc_id
-                        )
-                    )
-
-            # Handle blank text fallbacks BEFORE building the frozen object
-            if not safe_message.get("tool_calls"):
-                if not final_text and raw_text:
-                    _LOGGER.warning("⚠️ Warning: Thinking scrub wiped the entire response. Reverting to safe answer.")
-                    safe_message["content"] = "I heard you, but I couldn't process a clear response."
-                    final_text = safe_message["content"]
-            
-            # Build and append the frozen HA dataclass manually for the non-streaming loop.
-            ha_assistant_content = conversation.AssistantContent(
-                agent_id=self.entity_id,
-                content=final_text if final_text else None,
-                tool_calls=ha_tool_calls
-            )
-            chat_log.content.append(ha_assistant_content)
-
-            if not safe_message.get("tool_calls"):
-                messages.append(safe_message)
-                return safe_message["content"]
-
-            messages.append(safe_message)
-            
-            # =================================================================
-            # HYBRID EXECUTION ENGINE (Smart Grouping)
-            # =================================================================
-            execution_lanes = {}
-            unbound_counter = 0
-            
-            # 1. Inspect and Group Tools into Lanes
-            for tool_call in safe_message["tool_calls"]:
-                raw_args_payload = tool_call["function"]["arguments"]
-                repaired_args, argument_warning = self._fix_invalid_arguments(raw_args_payload)
-                args = {k: v for k, v in repaired_args.items() if v is not None and v != ""}
-                
-                # Identify the target entity/area to prevent race conditions
-                target = args.get("name") or args.get("area") or args.get("room")
-                
-                if target:
-                    lane_key = f"target_{str(target).lower().strip()}"
-                else:
-                    lane_key = f"unbound_{unbound_counter}"
-                    unbound_counter += 1
-                    
-                if lane_key not in execution_lanes:
-                    execution_lanes[lane_key] = []
-                    
-                tool_call["_clean_args"] = args
-                tool_call["_arg_warning"] = argument_warning
-                execution_lanes[lane_key].append(tool_call)
-
-            # 2. Define the isolated worker that processes a single lane sequentially
-            async def _async_process_lane(lane_calls):
-                lane_results = []
-                for tc in lane_calls:
-                    tool_name = tc["function"]["name"]
-                    args = tc["_clean_args"]
-                    argument_warning = tc["_arg_warning"]
-                    tc_id = tc.get("id")
-                    
-                    clean_cache_name = tool_name.replace("assist__", "")
-                    self.session_tool_cache[session_id].add(clean_cache_name)
-                    
-                    _LOGGER.info(f"⚙️ [LANE WORKER] Executing: {tool_name} with args {args}")
-                    
-                    try:
-                        ha_tool_input = llm.ToolInput(tool_name=tool_name, tool_args=args, id=tc_id)
-                        
-                        if tool_name in self.custom_tools:
-                            result = await self.custom_tools[tool_name].async_call(self.hass, ha_tool_input, ha_api_instance.llm_context)
-                        else:
-                            result = await ha_api_instance.async_call_tool(ha_tool_input)
-                        
-                        # Note: appending to a shared list is thread-safe in Python asyncio
-                        successful_tools.append(clean_cache_name)
-                        
-                        compressed_content = self._compress_tool_response(result, tool_name)
-                        if argument_warning:
-                            compressed_content += argument_warning
-
-                        # Return both the internal LLM message and the UI trace object
-                        lane_results.append({
-                            "llm_msg": {"role": "tool", "content": compressed_content, "name": tool_name, "tool_call_id": tc_id},
-                            "ha_trace": conversation.ToolResultContent(agent_id=self.entity_id, tool_name=tool_name, tool_result=compressed_content, tool_call_id=tc_id)
-                        })
-                        
-                    except Exception as e:
-                        _LOGGER.error(f"❌ [LANE WORKER] Tool exception {tool_name}: {e}")
-                        
-                        # Register the failure to abort the cache later
-                        failed_tools.append(clean_cache_name)
-                        
-                        # The LLM Nudge: Tell the AI exactly how to behave after a failure
-                        error_msg_str = json.dumps({
-                            "error": str(e),
-                            "system_directive": "This device failed to respond. Do not attempt to use alternative tools to achieve this goal. Stop and inform the user of the failure."
-                        })
-                        
-                        # TRACE PART 2: The Result (Error)
-                        lane_results.append({
-                            "llm_msg": {"role": "tool", "content": error_msg_str, "name": tool_name, "tool_call_id": tc_id},
-                            "ha_trace": conversation.ToolResultContent(agent_id=self.entity_id, tool_name=tool_name, tool_result=error_msg_str, tool_call_id=tc_id)
-                        })
-                        
-                        # The Circuit Breaker: Stop executing subsequent tools in this lane
-                        break
-                return lane_results
-
-            # 3. Fire lanes (Concurrently or Sequentially based on UI toggle)
-            enable_parallel = self.entry.options.get("enable_parallel_tools", True)
-            lane_tasks = [_async_process_lane(lane) for lane in execution_lanes.values()]
-            
-            finished_lanes = []
-            if enable_parallel:
-                _LOGGER.debug("⚡ Firing execution lanes in PARALLEL")
-                finished_lanes = await asyncio.gather(*lane_tasks)
-            else:
-                _LOGGER.debug("🐢 Firing execution lanes SEQUENTIALLY")
-                # Await each lane task one by one, halting until the previous finishes
-                for task in lane_tasks:
-                    result = await task
-                    finished_lanes.append(result)
-            
-            # 4. Unpack the results safely and append them to history and the HA chat log
-            if session_id not in self.history:
-                self.history[session_id] = []
-                
-            for lane_results in finished_lanes:
-                for res in lane_results:
-                    messages.append(res["llm_msg"])
-                    self.history[session_id].append(res["llm_msg"])
-                    chat_log.content.append(res["ha_trace"]) # ✨ Trace UI block pushed to log
-
-        # --- COMMIT TO CACHE ON SUCCESS ---
-        if failed_tools:
-            _LOGGER.warning(f"⚠️ [CACHE ABORTED] Routine '{query_hash}' contained failed tools: {list(set(failed_tools))}. Skipping cache save to prevent corrupt memory.")
         elif successful_tools:
-            # We use a set to ensure unique tools are saved for this routine
-            unique_tools = list(set(successful_tools))
-            _LOGGER.info(f"💾 [CACHE SUCCESS] Verified routine '{query_hash}'. Saving tools: {unique_tools}")
-            
-            self.semantic_cache[query_hash] = {
-                "tools": unique_tools,
-                "memories": memories
-            }
-            # Schedule the save to disk safely
-            self.hass.async_add_executor_job(self._save_cache)
+            _LOGGER.info(f"ℹ️ [CACHE SKIPPED] Query contains context-dependent terms.")
             
         return "I had to stop thinking because I used too many tools."
 
@@ -1310,7 +953,7 @@ class CustomAIAgent(conversation.ConversationEntity):
     async def _fetch_context(self, query: str) -> tuple[list, str, str]:
         """Fetch embeddings and query Qdrant, using a persistent cache for exact matches."""
   
-        # --- 1. CHECK THE SEMANTIC CACHE FIRST ---
+        # --- CHECK THE SEMANTIC CACHE FIRST ---
         clean_query = query.lower().strip()
         query_hash = hashlib.md5(clean_query.encode()).hexdigest()
 
@@ -1441,7 +1084,7 @@ class CustomAIAgent(conversation.ConversationEntity):
 
         try:
             async with asyncio.timeout(5.0):
-                # ⚡ Fire all Qdrant searches concurrently across all parsed sub-queries
+                # Fire all Qdrant searches concurrently across all parsed sub-queries
                 all_db_results = await asyncio.gather(*[_query_qdrant_for_chunk(q, v) for q, v in zip(valid_queries, valid_vectors)])
         except TimeoutError:
             _LOGGER.error("❌ Qdrant vector search timed out after 5 seconds.")
@@ -1467,7 +1110,7 @@ class CustomAIAgent(conversation.ConversationEntity):
 
                 for hit in tool_results.points:
                     tool_name = hit.payload.get("tool_id") or hit.payload.get("tool_name")
-                    clean_name = tool_name.replace("assist__", "")
+                    clean_name = tool_name.split("__")[-1]
                     
                     if clean_name in self.blacklisted_tools:
                         continue
