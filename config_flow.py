@@ -45,6 +45,7 @@ class AIToolsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 class AIToolsOptionsFlowHandler(config_entries.OptionsFlow):
     def __init__(self, config_entry) -> None:
+        self._entry_id = config_entry.entry_id
         self._options = dict(config_entry.options)
 
     async def async_step_init(self, user_input=None):
@@ -549,18 +550,23 @@ class AIToolsOptionsFlowHandler(config_entries.OptionsFlow):
 
     async def async_step_alarm_configure_room(self, user_input=None):
         room = self.selected_alarm_room
-        alarms_config = {k: dict(v) for k, v in self._options.get("alarms_config", {}).items()}
+        alarm_system = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}).get("alarm_system")
+        alarms_config = alarm_system.alarms_config if alarm_system else self._options.get("alarms_config", {})
         room_data = alarms_config.get(room, {})
 
         if user_input is not None:
             # INTERCEPT "NONE" SELECTION AND WIPE IT BLANK
             if user_input.get("fallback_notify") == "none":
                 user_input["fallback_notify"] = ""
-                
-            alarms_config[room] = user_input
-            new_options = dict(self._options)
-            new_options["alarms_config"] = alarms_config
-            self._options = new_options
+
+            if alarm_system:
+                await alarm_system.async_replace_room(room, user_input)
+            else:
+                new_alarms = {k: dict(v) for k, v in alarms_config.items()}
+                new_alarms[room] = user_input
+                new_options = dict(self._options)
+                new_options["alarms_config"] = new_alarms
+                self._options = new_options
             return await self.async_step_init()
 
         # --- DYNAMIC MEDIA PLAYER FILTERING ---
@@ -657,4 +663,6 @@ class AIToolsOptionsFlowHandler(config_entries.OptionsFlow):
 
     async def async_step_finish(self, user_input=None):
         """Finalize and Save."""
+        if self.hass.data.get(DOMAIN, {}).get(self._entry_id, {}).get("alarm_system"):
+            self._options.pop("alarms_config", None)
         return self.async_create_entry(title="Custom AI Options", data=self._options)

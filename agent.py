@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pkgutil
 import re
+import typing
 
 # Third-Party Imports
 import aiohttp
@@ -73,11 +74,17 @@ class CustomAIAgent(conversation.ConversationEntity):
         
         # Vector DB Settings
         self.vector_db_client = None
+        self.vector_db_backend = self.entry.options.get("vector_db_backend", "qdrant")
         self.vector_db_url = self.entry.options.get("vector_db_url", "http://localhost:6333")
-        self.vector_db_api = self.entry.options.get("vector_db_api_key", "")
-        self.use_rag = (   # Disable RAG if model or embed backend is set to None
-            self.embedding_model.lower() != "none" and 
-            self.embed_backend_type.lower() != "none"
+        self.vector_db_api = (
+            self.entry.options.get("vector_db_api_key")
+            or self.entry.options.get("qdrant_api_key")
+            or ""
+        )
+        self.use_rag = (   # Disable RAG if model, embed backend, or vector DB is set to None
+            self.embedding_model.lower() != "none"
+            and self.embed_backend_type.lower() != "none"
+            and self.vector_db_backend.lower() != "none"
         )
         
         # Determine model paths
@@ -113,11 +120,100 @@ class CustomAIAgent(conversation.ConversationEntity):
     @property
     def supported_languages(self) -> list[str]:
         return ["en"]
+    
         
     @property
     def name(self) -> str:
         return "Custom AI Agent"
     
+
+    def _build_ha_tool_result(
+        self, tool_name: str, tool_call_id: str, result_value: str, raw_result=None
+    ) -> conversation.ToolResultContent | None:
+        """Build a ToolResultContent compatible with the installed HA version."""
+        try:
+            params = inspect.signature(conversation.ToolResultContent.__init__).parameters
+            kwargs = {}
+
+            if "agent_id" in params:
+                kwargs["agent_id"] = self.entity_id
+            if "tool_call_id" in params:
+                kwargs["tool_call_id"] = tool_call_id
+            if "tool_name" in params:
+                kwargs["tool_name"] = tool_name
+
+            try:
+                parsed_result = json.loads(result_value)
+                if not isinstance(parsed_result, dict):
+                    parsed_result = {"result": parsed_result}
+            except (TypeError, ValueError):
+                parsed_result = {"result": result_value}
+
+            if "tool_result" in params:
+                kwargs["tool_result"] = parsed_result
+            elif "result" in params:
+                wrapped = None
+                candidate_types = []
+
+                try:
+                    result_hint = typing.get_type_hints(conversation.ToolResultContent).get("result")
+                    if result_hint is not None:
+                        origin = typing.get_origin(result_hint)
+                        if isinstance(origin, type):
+                            candidate_types.append(origin)
+                        elif isinstance(result_hint, type):
+                            candidate_types.append(result_hint)
+                        for arg in typing.get_args(result_hint):
+                            arg_origin = typing.get_origin(arg)
+                            if isinstance(arg_origin, type):
+                                candidate_types.append(arg_origin)
+                            elif isinstance(arg, type):
+                                candidate_types.append(arg)
+                except Exception:
+                    pass
+
+                for fallback_cls in (
+                    getattr(llm, "ToolResult", None),
+                    getattr(conversation, "ToolResult", None),
+                ):
+                    if isinstance(fallback_cls, type) and fallback_cls not in candidate_types:
+                        candidate_types.append(fallback_cls)
+
+                for cls in candidate_types:
+                    if cls is dict:
+                        continue
+                    try:
+                        if raw_result is not None and isinstance(raw_result, cls) and hasattr(raw_result, "data"):
+                            wrapped = raw_result
+                            break
+                        cls_params = inspect.signature(cls.__init__).parameters
+                        if "data" in cls_params:
+                            wrapped = cls(data=parsed_result)
+                            break
+                    except Exception:
+                        continue
+
+                if wrapped is None or not hasattr(wrapped, "data"):
+                    _LOGGER.warning(
+                        "Skipping HA ToolResultContent trace: could not wrap result with '.data' (candidates: %s)",
+                        candidate_types,
+                    )
+                    return None
+
+                kwargs["result"] = wrapped
+            elif "content" in params:
+                kwargs["content"] = result_value
+
+            return conversation.ToolResultContent(**kwargs)
+        except Exception as err:
+            _LOGGER.warning(
+                "Skipping HA ToolResultContent trace (expected params: %s): %s",
+                list(inspect.signature(conversation.ToolResultContent.__init__).parameters),
+                err,
+            )
+            return None
+
+        
     def _sync_load_cache(self):
         """Synchronously load the cache (called by executor job)."""
         if self.cache_file.exists():
@@ -139,6 +235,7 @@ class CustomAIAgent(conversation.ConversationEntity):
         if len(clean.split()) <= 2:
             return False
         return True
+    
 
     def _save_cache(self):
         """Saves the RAM cache to disk so it survives reboots."""
@@ -392,11 +489,19 @@ class CustomAIAgent(conversation.ConversationEntity):
 
     def _compress_tool_response(self, result, tool_name: str) -> str:
         """Compresses HA intent responses to save tokens and maintain fine-tuning patterns."""
-        # Standardize native Home Assistant intent response objects into standard dictionaries
+        # Standardize native HA ToolResult / IntentResponse objects into a mutable dict copy
         if hasattr(result, "as_dict"):
-            result_dict = result.as_dict()
+            result_dict = dict(result.as_dict())
         elif isinstance(result, dict):
-            result_dict = result
+            result_dict = dict(result)
+        elif hasattr(result, "data"):
+            inner = result.data
+            if hasattr(inner, "as_dict"):
+                result_dict = dict(inner.as_dict())
+            elif isinstance(inner, dict):
+                result_dict = dict(inner)
+            else:
+                result_dict = {"result": str(inner)}
         else:
             result_dict = {}
 
@@ -411,16 +516,13 @@ class CustomAIAgent(conversation.ConversationEntity):
                     speech_text = speech_text.replace(raw_timestamp, f"{raw_timestamp} ({friendly_time})")
                 except ValueError:
                     continue
-            
-            # Write it back safely to whichever object structure came in
-            if hasattr(result, "as_dict"):
-                if hasattr(result, "speech") and "plain" in result.speech:
-                    result.speech["plain"]["speech"] = speech_text
-            else:
-                result["result"] = speech_text
-                
-            _LOGGER.debug(f"⏰ Converted tool response times cleanly: {speech_text}")
 
+            result_dict["result"] = speech_text
+
+            if hasattr(result, "as_dict") and hasattr(result, "speech") and "plain" in result.speech:
+                result.speech["plain"]["speech"] = speech_text
+
+            _LOGGER.debug(f"⏰ Converted tool response times cleanly: {speech_text}")
         if tool_name in self.custom_tools:
             return json.dumps(result_dict, default=str)
             
@@ -524,9 +626,9 @@ class CustomAIAgent(conversation.ConversationEntity):
         if self.vector_db_client is not None:
             return self.vector_db_client
 
-        backend = self.entry.options.get("vector_db_backend", "qdrant")
-        url = self.entry.options.get("vector_db_url", "http://localhost:6333")
-        api_key = self.entry.options.get("qdrant_api_key", "")
+        backend = self.vector_db_backend.lower()
+        url = self.vector_db_url
+        api_key = self.vector_db_api
 
         def _create_client():
             if backend == "qdrant":
@@ -915,14 +1017,15 @@ class CustomAIAgent(conversation.ConversationEntity):
 
                         lane_results.append({
                             "llm_msg": {"role": "tool", "content": compressed_content, "name": tool_name, "tool_call_id": tc_id},
-                            "ha_trace": conversation.ToolResultContent(agent_id=self.entity_id, tool_name=tool_name, tool_result=compressed_content, tool_call_id=tc_id)
+                            "ha_trace": self._build_ha_tool_result(tool_name, tc_id, compressed_content, raw_result=result)
                         })
+
                     except Exception as e:
                         failed_tools.append(clean_cache_name)
                         error_msg_str = json.dumps({"error": str(e), "system_directive": "Device failed. Stop execution."})
                         lane_results.append({
                             "llm_msg": {"role": "tool", "content": error_msg_str, "name": tool_name, "tool_call_id": tc_id},
-                            "ha_trace": conversation.ToolResultContent(agent_id=self.entity_id, tool_name=tool_name, tool_result=error_msg_str, tool_call_id=tc_id)
+                            "ha_trace": self._build_ha_tool_result(tool_name, tc_id, error_msg_str)
                         })
                         break
                 return lane_results
@@ -930,12 +1033,13 @@ class CustomAIAgent(conversation.ConversationEntity):
             enable_parallel = self.entry.options.get("enable_parallel_tools", True)
             lane_tasks = [_async_process_lane(lane) for lane in execution_lanes.values()]
             finished_lanes = await asyncio.gather(*lane_tasks) if enable_parallel else [await task for task in lane_tasks]
-            
+
             for lane_results in finished_lanes:
                 for res in lane_results:
                     messages.append(res["llm_msg"])
                     self.history[session_id].append(res["llm_msg"])
-                    chat_log.content.append(res["ha_trace"])
+                    if res["ha_trace"] is not None:
+                        chat_log.content.append(res["ha_trace"])
 
         if failed_tools:
             _LOGGER.warning(f"⚠️ [CACHE ABORTED] Routine contained failed tools.")
@@ -1040,6 +1144,9 @@ class CustomAIAgent(conversation.ConversationEntity):
             return [], "", query_hash
 
         client = await self._get_vector_db_client()
+        if client is None:
+            _LOGGER.warning("⚠️ Vector DB client is unavailable; bypassing vector search.")
+            return None, "", query_hash        
         always_allow = ["smart_web_search", "GetLiveContext"]
         unlocked_tools = list(always_allow)
         padded_limit = self.TOOL_LIMIT + len(self.blacklisted_tools)
